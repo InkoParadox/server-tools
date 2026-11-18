@@ -3,6 +3,7 @@ import base64
 import copy
 import json
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -87,6 +88,81 @@ class ResolverDNS(unittest.TestCase):
         self.assertEqual(text,'[Resolve]\nDNS=1.1.1.1\nFallbackDNS=8.8.8.8\nDomains=~.\n')
         self.assertIn({'type':'resolved-restart'},pl.actions)
         self.assertIn('2001:db8::53',self.e.p('/etc/systemd/resolved.conf').read_text())
+
+    def test_google_ipv6_only_fallback_is_probed_before_planning_replacement(self):
+        path='/etc/systemd/resolved.conf'
+        original='[Resolve]\nDNS=1.1.1.1\nFallbackDNS=2001:4860:4860::8888 2001:4860:4860::8844\nDomains=~.\n'
+        self.write(path,original)
+        self.before['resolver']['resolved_dns']={'global':['1.1.1.1']}
+        self.before['resolver']['resolved_domains']={'global':['~.']}
+        original_resolver=copy.deepcopy(self.before['resolver'])
+        pl,probe=self.plan()
+        self.assertEqual(probe.call_args_list,[unittest.mock.call('8.8.8.8'),unittest.mock.call('8.8.4.4')])
+        self.assertEqual(base64.b64decode(pl.changes[path]['data']).decode(),
+                         original.replace('2001:4860:4860::8888 2001:4860:4860::8844','8.8.8.8 8.8.4.4'))
+        self.assertEqual(base64.b64decode(pl.watched[path]['data']).decode(),original)
+        self.assertEqual(self.e.p(path).read_text(),original)
+        self.assertEqual(self.e.resolver_after(self.before),original_resolver)
+        self.assertEqual(pl.actions,[{'type':'resolved-restart'}])
+
+    def test_google_fallback_uses_effective_dropins_and_reset(self):
+        main='/etc/systemd/resolved.conf'
+        first='/etc/systemd/resolved.conf.d/10-first.conf'
+        last='/etc/systemd/resolved.conf.d/20-last.conf'
+        self.before['resolver']['resolved_dns']={'global':[]}
+        self.write(main,'[Resolve]\nFallbackDNS=192.0.2.53 2001:db8::53\n')
+        self.write(first,'[Resolve]\nFallbackDNS=\nFallbackDNS=2001:4860:4860:0:0:0:0:8844\n')
+        self.write(last,'[Resolve]\nFallbackDNS=2001:4860:4860::8888\n')
+        pl,probe=self.plan()
+        self.assertEqual(probe.call_args_list,[unittest.mock.call('8.8.4.4'),unittest.mock.call('8.8.8.8')])
+        for path,content in ((main,'FallbackDNS=192.0.2.53'),(first,'FallbackDNS=\nFallbackDNS=8.8.4.4'),(last,'FallbackDNS=8.8.8.8')):
+            self.assertEqual(base64.b64decode(pl.changes[path]['data']).decode(),'[Resolve]\n'+content+'\n')
+
+    def test_mixed_fallback_keeps_existing_ipv4_without_google_replacements(self):
+        path='/etc/systemd/resolved.conf'
+        self.before['resolver']['resolved_dns']={'global':[]}
+        self.write(path,'[Resolve]\nFallbackDNS=2001:4860:4860::8888 9.9.9.9 2001:db8::53 1.1.1.1\n')
+        pl,probe=self.plan()
+        self.assertEqual(base64.b64decode(pl.changes[path]['data']),b'[Resolve]\nFallbackDNS=9.9.9.9 1.1.1.1\n')
+        probe.assert_not_called()
+
+    def test_cloudflare_fallback_preserves_provider_and_order(self):
+        path='/etc/systemd/resolved.conf'
+        self.before['resolver']['resolved_dns']={'global':[]}
+        self.write(path,'[Resolve]\nFallbackDNS=2606:4700:4700::1001 2606:4700:4700::1111\n')
+        pl,probe=self.plan()
+        self.assertEqual(probe.call_args_list,[unittest.mock.call('1.0.0.1'),unittest.mock.call('1.1.1.1')])
+        self.assertEqual(base64.b64decode(pl.changes[path]['data']),b'[Resolve]\nFallbackDNS=1.0.0.1 1.1.1.1\n')
+
+    def test_unknown_fallback_or_one_failed_google_probe_stops_before_staging(self):
+        path='/etc/systemd/resolved.conf'
+        self.before['resolver']['resolved_dns']={'global':[]}
+        for second,error,message in (('2001:db8::53',None,'has no IPv4 address'),
+                                     ('2001:4860:4860::8844',OSError('timeout'),'8.8.4.4 failed')):
+            with self.subTest(second=second):
+                original='[Resolve]\nFallbackDNS=2001:4860:4860::8888 '+second+'\n'
+                self.write(path,original)
+                pl=self.e.Plan()
+                with patch.object(self.e,'dns4_probe',side_effect=[None,error]) as probe:
+                    with self.assertRaisesRegex(self.e.Stop,re.escape(path)+'.*'+message):self.e.plan_dns(pl,self.before)
+                self.assertEqual(probe.call_count,2 if error else 0)
+                self.assertFalse(pl.changes)
+                self.assertFalse(pl.actions)
+                self.assertEqual(self.e.p(path).read_text(),original)
+                self.assertFalse(self.e.p('/var/lib/mist-ipv6').exists())
+
+    def test_fallback_only_uplink_projection_keeps_domains_and_rolls_back(self):
+        original=b'nameserver 2001:4860:4860::8888\nnameserver 2001:4860:4860::8844\nsearch example.test\n'
+        self.write('/etc/systemd/resolved.conf','[Resolve]\nFallbackDNS=2001:4860:4860::8888 2001:4860:4860::8844\n')
+        target='/run/systemd/resolve/resolv.conf'
+        self.write(target,original.decode())
+        self.e.p('/etc/resolv.conf').symlink_to('../run/systemd/resolve/resolv.conf')
+        resolver=self.before['resolver']
+        resolver.update(link='../run/systemd/resolve/resolv.conf',data=base64.b64encode(original).decode(),resolved_dns={'global':[]})
+        self.plan()
+        after=b'nameserver 8.8.8.8\nnameserver 8.8.4.4\nsearch example.test\n'
+        self.assertEqual(base64.b64decode(self.e.resolver_after(self.before)['data']),after)
+        self.assertEqual(self.e.resolver_after(dict(self.before,dns_delta=False)),resolver)
 
     def test_runtime_global_override_refused(self):
         self.before['resolver']['resolved_dns']['global']=['1.1.1.1','2001:db8::53']

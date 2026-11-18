@@ -3,7 +3,7 @@
 import argparse,base64,copy,ctypes,errno,fcntl,socket,struct,collections,glob,hashlib,ipaddress,json,os,pathlib,re,shlex,shutil,signal,stat,subprocess,sys,tempfile,time,uuid
 need_python = sys.version_info >= (3,8)
 if not need_python:raise SystemExit('STOP: Python >=3.8 required; no package installed')
-VERSION='2.4.0'
+VERSION='2.4.1'
 APPLY_DEADLINE=None
 ROOT=pathlib.Path('/')
 STATE='/var/lib/mist-ipv6'
@@ -831,8 +831,15 @@ def resolver_after(before):
         result['resolved_dns']={scope:[v for v in values if not dns_is6(v)] for scope,values in resolved_map(result['resolved_dns']).items()}
         if result.get('link') and p('/etc/resolv.conf').resolve()==p('/run/systemd/resolve/resolv.conf').resolve():
             text=base64.b64decode(result['data']).decode()
-            result['data']=base64.b64encode(''.join(line for line in text.splitlines(keepends=True)
-                if not (len(line.split())>1 and line.split()[0]=='nameserver' and dns_is6(line.split()[1]))).encode()).decode()
+            replacements=before.get('dns_uplink_fallback',{})
+            lines=[]
+            for line in text.splitlines(keepends=True):
+                fields=line.split()
+                if len(fields)>1 and fields[0]=='nameserver' and dns_is6(fields[1]):
+                    if fields[1] not in replacements:continue
+                    line='nameserver '+replacements[fields[1]]+'\n'
+                lines.append(line)
+            result['data']=base64.b64encode(''.join(lines).encode()).decode()
     return result
 
 def getent4_ok(name):
@@ -915,6 +922,18 @@ def interface_dns_source(pl,scope):
             if current==scope and re.match(r'\s*dns-(?:nameservers|search)\s+',line):out.append(line+'\n')
     return ''.join(out)
 
+def fallback_ipv4(fallback):
+    equivalents={'2001:4860:4860::8888':'8.8.8.8','2001:4860:4860::8844':'8.8.4.4',
+                 '2606:4700:4700::1111':'1.1.1.1','2606:4700:4700::1001':'1.0.0.1'}
+    replacements={}
+    for path,server in fallback:
+        try:ipv4=equivalents[str(ipaddress.IPv6Address(server))]
+        except (ValueError,KeyError) as error:
+            raise Stop(path+': resolved FallbackDNS has no IPv4 address and no confirmed equivalent for '+server) from error
+        replacements[server]=ipv4
+    return replacements
+
+
 def plan_dns(pl,before):
     resolver_before=before['resolver'];scopes=resolved_map(resolver_before.get('resolved_dns',{}))
     if 'resolved_dns' not in resolver_before:return
@@ -926,7 +945,7 @@ def plan_dns(pl,before):
               (values or resolver_before.get('resolved_domains',{}).get(scope))}
     # Global resolved DNS is read from the actual merged persistent source,
     # not from /etc/resolv.conf (which remains owned by its manager).
-    global_sources={};effective={};global_dns=[];fallback=[]
+    global_sources={};global_dns=[];fallback_lines=[];edits={}
     main=next((path for path in ('/etc/systemd/resolved.conf','/run/systemd/resolved.conf','/usr/local/lib/systemd/resolved.conf','/usr/lib/systemd/resolved.conf') if p(path).exists()),'/etc/systemd/resolved.conf')
     if p(main).exists():global_sources[main]=main
     drops={}
@@ -942,18 +961,19 @@ def plan_dns(pl,before):
             for line in lines:
                 match=re.match(r'(\s*)(DNS|FallbackDNS)\s*=\s*(.*?)\s*$',line) if section=='Resolve' else None
                 if match:
-                    ws,key,value=match.groups();tokens=shlex.split(value);target=global_dns if key=='DNS' else fallback
-                    if not tokens:target.clear()
-                    else:target.extend(tokens)
+                    ws,key,value=match.groups();tokens=shlex.split(value)
+                    if key=='DNS':
+                        if tokens:global_dns.extend(tokens)
+                        else:global_dns.clear()
+                    elif tokens:fallback_lines.append((path,out,len(out),ws,tokens))
+                    else:fallback_lines.clear()
                     kept=[v for v in tokens if not dns_is6(v)]
                     if kept!=tokens:
                         need(not path.startswith('/run/'),'unknown runtime resolved writer: '+path+' DNS '+value)
                         # A filtered IPv6-only assignment must not reset prior IPv4 entries.
                         line=ws+key+'='+' '.join(kept)+'\n' if kept else '';modified=True
                 out.append(line)
-        if modified:
-            destination=path if path.startswith('/etc/') else ('/etc/systemd/resolved.conf' if path==main else '/etc/systemd/resolved.conf.d/'+pathlib.Path(path).name)
-            pl.put(destination,''.join(out).encode());restart=True
+        if modified:edits[path]=out
     if 'global' in changed:
         need(scopes['global']==global_dns,'global resolved runtime DNS has unknown owner: '+str(scopes['global']))
     for scope,values in checking.items():
@@ -1038,9 +1058,26 @@ def plan_dns(pl,before):
                 for zone,positive in zone_checks:dns4_probe(server,zone,positive=positive,qtype=6,iface=None if scope=='global' else scope)
             except (OSError,ValueError) as error:raise Stop(reason+' retained IPv4 DNS '+server+' unreachable: '+str(error)) from error
         if public and kept:before['dns_probe_required']=True
-    if any(dns_is6(v) for v in fallback):
-        need(any(not dns_is6(v) for v in fallback),'resolved FallbackDNS has no IPv4 address: '+','.join(fallback))
-    if changed:before['dns_delta']=True
+    fallback=[(path,server) for path,_,_,_,tokens in fallback_lines for server in tokens]
+    fallback_has_ipv6=any(dns_is6(server) for _,server in fallback)
+    if fallback_has_ipv6 and all(dns_is6(server) for _,server in fallback):
+        replacements=fallback_ipv4(fallback)
+        sources=', '.join(dict.fromkeys(path for path,_ in fallback))
+        need(resolver_before.get('resolved_dnsovertls',{}).get('global',['no'])==['no'],
+             sources+': resolved FallbackDNS uses DNS-over-TLS; direct IPv4 validation unsupported')
+        for server in dict.fromkeys(replacements.values()):
+            try:dns4_probe(server)
+            except (OSError,ValueError,Stop) as error:
+                raise Stop(sources+': resolved FallbackDNS replacement IPv4 DNS '+server+' failed: '+str(error)) from error
+        for _,out,index,ws,tokens in fallback_lines:
+            out[index]=ws+'FallbackDNS='+' '.join(replacements[server] for server in tokens)+'\n'
+        if not any(scopes.values()):
+            # resolved exports its fallback servers in the uplink file when no primary DNS exists.
+            before['dns_uplink_fallback']={str(ipaddress.IPv6Address(server)):ipv4 for server,ipv4 in replacements.items()}
+    for path,out in edits.items():
+        destination=path if path.startswith('/etc/') else ('/etc/systemd/resolved.conf' if path==main else '/etc/systemd/resolved.conf.d/'+pathlib.Path(path).name)
+        pl.put(destination,''.join(out).encode());restart=True
+    if changed or (fallback_has_ipv6 and not any(scopes.values())):before['dns_delta']=True
     before['dns_probes']=['example.com']
     before['dns_zone_probes']=[]
     for scope in checking:
@@ -1362,7 +1399,7 @@ def load(d,expected_value=None):
     for name in BACKUP_COPIES:
         try:
             b=(d/(name+'.json')).read_bytes();expected=(d/(name+'.sha256')).read_text().strip();need(sha(b)==expected,'backup digest mismatch')
-            s=json.loads(b);need(s['version'] in ('2.1','2.2','2.3','2.3.1','2.3.2','2.3.3','2.3.4',VERSION),'backup version mismatch')
+            s=json.loads(b);need(s['version'] in ('2.1','2.2','2.3','2.3.1','2.3.2','2.3.3','2.3.4','2.4.0',VERSION),'backup version mismatch')
             need(s['machine']==p('/etc/machine-id').read_text().strip(),'backup belongs to a different machine')
             need(sha((d/'tool.sh').read_bytes())==s['tool_sha'],'backup tool digest mismatch')
             for path,r in s['files'].items():
