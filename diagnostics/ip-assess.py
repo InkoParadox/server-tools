@@ -43,7 +43,13 @@ def stamp(text):
         raise ValueError("наблюдению нужен часовой пояс (например, Z или +03:00)")
     part, fraction, zone = match.groups()
     fraction = fraction or ""
-    parsed = datetime.fromisoformat(part + ("." + fraction[:6] if fraction else "") + zone.replace("Z", "+00:00"))
+    zone = zone.replace("Z", "+00:00")
+    if len(zone) == 5:
+        zone = f"{zone[:3]}:{zone[3:]}"
+    if fraction and len(part) == 16:
+        part += ":00"
+    microseconds = "." + fraction[:6].ljust(6, "0") if fraction else ""
+    parsed = datetime.fromisoformat(part + microseconds + zone)
     return Timestamp(parsed.astimezone(timezone.utc), int(fraction[6:].ljust(12, "0")))
 
 
