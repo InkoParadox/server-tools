@@ -139,6 +139,13 @@ class IPAssessmentTests(unittest.TestCase):
         self.assertEqual(self.result("--v27", stale)["availability"]["status"], "STALE")
         self.assertEqual(self.result("--v27", ipv6)["availability"]["status"], "NOT_RUN")
 
+    def test_iso_dates_with_short_fractions_and_compact_offsets(self):
+        row = dict(exit_row("192.0.2.10", "2026-11-29T11:04:30.1+0300"))
+        snapshot = self.snapshot([row])
+        result = self.result("--snapshot", snapshot)
+        self.assertEqual(result["own"]["vpn_exit"][0]["observed_at"],
+                         "2026-11-29T08:04:30.100000Z")
+
     def test_bad_input_exits_cleanly(self):
         broken = self.snapshot({})
         v27 = self.save("broken-v27.json", {"schema": "mist-v27-result/v1", "ip": TARGET, "family": "IPv4",
