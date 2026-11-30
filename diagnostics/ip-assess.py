@@ -2,6 +2,7 @@
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -12,6 +13,7 @@ from pathlib import Path
 import re
 import sys
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
@@ -23,8 +25,11 @@ KNETA_FIELDS = {"run_id", "job_id", "checker_index", "observed_at_utc", "protoco
 TUNNEL_PROTOCOLS = {"vless", "vmess", "trojan", "ss", "hysteria2", "wireguard", "openvpn", "sstp", "ikev2"}
 KNETA_API = "https://api.github.com/repos/koffecito/Kneta/actions"
 VPN_GATE_REPO = "onlyactions/vpngate-monitor"
-VPN_GATE_REF = f"https://api.github.com/repos/{VPN_GATE_REPO}/git/ref/heads/main"
+VPN_GATE_API = f"https://api.github.com/repos/{VPN_GATE_REPO}"
+VPN_GATE_REF = f"{VPN_GATE_API}/git/ref/heads/main"
 VPN_GATE_RAW = f"https://raw.githubusercontent.com/{VPN_GATE_REPO}"
+HISTORY_DAYS = 7
+HISTORY_SNAPSHOT_LIMIT = 21
 KNETA_EXIT = re.compile(
     r"^(\S+) \[xray (\d+)\] OK\s+(?:\([^)]*\)\s+)*([a-z0-9]+)://\S+\s+([0-9.]+) \| [A-Z]{2}\s*$"
 )
@@ -203,8 +208,18 @@ def public_vpn_gate():
     try:
         ref = json.loads(download(VPN_GATE_REF, 64 * 1024))
         commit = ref["object"]["sha"]
-        if (ref["ref"] != "refs/heads/main" or ref["object"]["type"] != "commit"
-                or not re.fullmatch(r"[0-9a-f]{40}", commit)):
+        if ref["ref"] != "refs/heads/main" or ref["object"]["type"] != "commit":
+            raise ValueError("неверный идентификатор снимка")
+    except HTTPError as error:
+        raise ValueError(f"VPN Gate Monitor недоступен: HTTP {error.code}") from None
+    except (OSError, HTTPException, KeyError, TypeError, ValueError):
+        raise ValueError("не удалось получить и сверить снимок VPN Gate Monitor") from None
+    return load_vpn_gate_snapshot(commit)
+
+
+def load_vpn_gate_snapshot(commit):
+    try:
+        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
             raise ValueError("неверный идентификатор снимка")
         base = f"{VPN_GATE_RAW}/{commit}/data"
         summary = json.loads(download(f"{base}/summary.json", 64 * 1024))
@@ -367,6 +382,65 @@ def in_host_range(address, network):
     )
 
 
+def vpn_gate_history(address, network, as_of, current_rows, current_coverage):
+    start = as_of.value.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=HISTORY_DAYS - 1)
+    query = urlencode({
+        "sha": "main", "path": "data/latest.json",
+        "since": (start - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "per_page": HISTORY_SNAPSHOT_LIMIT + 1,
+    })
+    try:
+        entries = json.loads(download(f"{VPN_GATE_API}/commits?{query}", 1024 * 1024))
+        if not isinstance(entries, list):
+            raise ValueError("ожидался список снимков")
+    except (OSError, HTTPException, ValueError):
+        return {"status": "unavailable", "dates_utc": []}
+
+    incomplete = len(entries) > HISTORY_SNAPSHOT_LIMIT
+    commits = {}
+    for entry in entries[:HISTORY_SNAPSHOT_LIMIT]:
+        commit = entry.get("sha") if isinstance(entry, dict) else None
+        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+            incomplete = True
+            continue
+        commits[commit] = None
+
+    def fetch(commit):
+        if commit == current_coverage.get("commit"):
+            return current_rows, current_coverage
+        try:
+            return load_vpn_gate_snapshot(commit)
+        except ValueError:
+            return None
+
+    dates = set()
+    last_seen = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for snapshot in pool.map(fetch, commits):
+            if snapshot is None:
+                incomplete = True
+                continue
+            rows, coverage = snapshot
+            observed = stamp(coverage["first_observed_at"])
+            if observed.value < start or stamp(coverage["last_observed_at"]) > as_of:
+                continue
+            dates.add(observed.value.date().isoformat())
+            for row in rows:
+                peer = row.address
+                if peer == address or in_host_range(peer, network):
+                    last_seen[peer] = max(last_seen.get(peer, observed), observed)
+
+    if not dates:
+        return {"status": "unavailable", "dates_utc": []}
+    own = last_seen.pop(address, None)
+    return {
+        "status": "partial" if incomplete or len(dates) < HISTORY_DAYS else "complete",
+        "dates_utc": sorted(dates),
+        "own_last_seen_utc": own.value.date().isoformat() if own else None,
+        "neighbors": {str(peer): last_seen[peer].value.date().isoformat() for peer in sorted(last_seen)},
+    }
+
+
 def assess(address, network, sources, as_of, max_age, v27):
     boundary = as_of.before(max_age)
     recent_exits = defaultdict(set)
@@ -520,6 +594,23 @@ def print_auto_details(result):
     print_human(result)
 
 
+def print_vpn_gate_history(history):
+    print(f"\n{AUTO_HEADING_COLOR}История VPN Gate Monitor за {HISTORY_DAYS} дней{ANSI_RESET}")
+    if history["status"] == "unavailable":
+        print("\033[1;33mИстория недоступна\033[0m")
+        return
+    if history["status"] == "partial":
+        print("\033[1;33mИстория неполная\033[0m")
+    dates = history["dates_utc"]
+    print(f"Дни со снимками: {len(dates)} из {HISTORY_DAYS} (UTC: {', '.join(dates)})")
+    own = history["own_last_seen_utc"]
+    print(f"Свой IP: найден, последнее наблюдение {own} UTC" if own else "Свой IP: совпадений в истории нет")
+    neighbors = history["neighbors"]
+    print(f"Уникальных совпадений среди соседей /24: {len(neighbors)}")
+    for ip, seen in neighbors.items():
+        print(f"  {ip} · последнее наблюдение {seen} UTC")
+
+
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ipv4", type=IPv4Address, nargs="?")
@@ -567,12 +658,19 @@ def run():
         parser.exit(2, f"Ошибка входных данных: {exc}\n")
     if coverage:
         result["coverage"] = coverage
+    if args.auto and args.details:
+        if not args.json:
+            print_auto_summary(result, network)
+            print_auto_details(result)
+            sys.stdout.flush()
+        result["vpn_gate_history"] = vpn_gate_history(address, network, as_of, data, coverage)
+        if not args.json:
+            print_vpn_gate_history(result["vpn_gate_history"])
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     elif args.auto:
-        print_auto_summary(result, network)
-        if args.details:
-            print_auto_details(result)
+        if not args.details:
+            print_auto_summary(result, network)
     else:
         print_human(result)
 

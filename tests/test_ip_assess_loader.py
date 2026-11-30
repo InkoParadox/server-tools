@@ -1,7 +1,7 @@
 """Exercise one pinned download and the actual child interpreter without the network."""
 
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from http.client import IncompleteRead
 import importlib.util
@@ -17,6 +17,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
 
 
 DIAGNOSTICS = Path(__file__).resolve().parents[1] / "diagnostics"
@@ -369,6 +370,8 @@ class IPLoaderTests(unittest.TestCase):
         self.assertEqual(result["neighbors_cidr"], "1.1.1.0/24")
         self.assertEqual(result["input_rows"], 4)
         self.assertEqual(result["coverage"]["source_failures"], ["журнал Kneta недоступен: HTTP 403"])
+        self.assertNotIn("vpn_gate_history", result)
+        self.assertFalse(any("/commits?" in url for url in fetched))
 
         stale = json.loads(snapshots[f"{gate}/summary.json"])
         stale["meta"]["fetched_at"] = stale["run"]["generated_at"] = "2000-01-01T00:00:00Z"
@@ -381,6 +384,88 @@ class IPLoaderTests(unittest.TestCase):
         failure = json.loads(run_auto("--json", status=2))
         self.assertEqual(failure["message"], "Данных недостаточно")
         self.assertIn("не удалось получить и сверить снимок VPN Gate Monitor", failure["reason"])
+
+    def test_auto_details_history_is_deduplicated_and_keeps_current_result_on_failure(self):
+        run = runpy.run_path(str(DIAGNOSTICS / loader.SCRIPT))["run"]
+        fixed_now = datetime(2026, 11, 30, 12, 35, tzinfo=timezone.utc)
+        clock = Mock(wraps=datetime)
+        clock.now.return_value = fixed_now
+        commits = [f"{day + 1:040x}" for day in range(7)]
+        archive = "https://api.github.com/repos/onlyactions/vpngate-monitor/commits"
+        requested = []
+        files = {}
+
+        def add_snapshot(day, exits):
+            when = (fixed_now - timedelta(days=day)).isoformat()
+            base = f"https://raw.githubusercontent.com/onlyactions/vpngate-monitor/{commits[day]}/data"
+            items = [{"IP": "8.8.8.14", "test": {"alive": True, "exit_ip": ip}} for ip in exits]
+            items.append({"IP": "8.8.8.15", "test": {"alive": False, "exit_ip": "8.8.8.15"}})
+            files[f"{base}/latest.json"] = json.dumps(items).encode()
+            files[f"{base}/summary.json"] = json.dumps({
+                "meta": {"fetched_at": when}, "run": {"generated_at": when},
+                "tested": len(items), "alive": len(exits), "untested": 0,
+            }).encode()
+            return f"{base}/latest.json"
+
+        today = add_snapshot(0, ["1.1.1.1"])
+        failed_day = add_snapshot(1, ["8.8.8.12", "8.8.8.12", "8.8.8.255", "2606:4700:4700::1111"])
+        add_snapshot(2, ["8.8.8.8", "8.8.8.12"])
+        for day in range(3, 7):
+            add_snapshot(day, ["1.1.1.1"])
+        files[archive] = json.dumps([{"sha": commit} for commit in [*commits, commits[1]]]).encode()
+        files["https://api.ipify.org"] = b"8.8.8.8"
+        files["https://api.github.com/repos/onlyactions/vpngate-monitor/git/ref/heads/main"] = ref(commits[0])
+
+        def open_fixture(request, timeout):
+            url = urlsplit(request.full_url)
+            endpoint = url._replace(query="").geturl()
+            requested.append(request.full_url)
+            if endpoint == archive:
+                self.assertEqual(parse_qs(url.query), {
+                    "sha": ["main"], "path": ["data/latest.json"], "since": ["2026-11-23T23:59:59Z"],
+                    "per_page": ["22"],
+                })
+            if "/Kneta/" in endpoint or files[endpoint] is None:
+                raise HTTPError(request.full_url, 403, "unavailable", {}, None)
+            return Response(files[endpoint], request.full_url)
+
+        def auto(*args):
+            stdout = StringIO()
+            with (patch.dict(run.__globals__, {"datetime": clock, "build_opener": Mock(
+                      return_value=Mock(open=open_fixture))}),
+                  patch.object(sys, "argv", ["ip-assess.py", "--auto", "--details", *args]),
+                  redirect_stdout(stdout), redirect_stderr(StringIO())):
+                run()
+            return stdout.getvalue()
+
+        result = json.loads(auto("--json"))
+        self.assertEqual(result["own"]["vpn_exit"], [])
+        self.assertEqual(result["neighbors"]["known_recent_unique"], 0)
+        history = result["vpn_gate_history"]
+        self.assertEqual(history["status"], "complete")
+        self.assertEqual(history["dates_utc"], [f"2026-11-{day}" for day in range(24, 31)])
+        self.assertEqual(history["own_last_seen_utc"], "2026-11-28")
+        self.assertEqual(history["neighbors"], {"8.8.8.12": "2026-11-29"})
+        self.assertEqual(requested.count(today), 1)
+        self.assertEqual(requested.count(failed_day), 1)
+
+        files[failed_day] = None
+        output = auto()
+        self.assertLess(output.index("0 из 253"), output.index("История VPN Gate Monitor за 7 дней"))
+        self.assertIn("История неполная", output)
+        dates_line, = [line for line in output.splitlines() if line.startswith("Дни со снимками")]
+        self.assertIn("6 из 7", dates_line)
+        self.assertIn("2026-11-30", dates_line)
+        self.assertNotIn("2026-11-29", dates_line)
+        self.assertIn("8.8.8.12 · последнее наблюдение 2026-11-28 UTC", output)
+
+        for index in (None, b"[]", b"{}", json.dumps([{"sha": commits[1]}]).encode()):
+            with self.subTest(index=index):
+                files[archive] = index
+                output = auto()
+                self.assertIn("0 из 253", output)
+                self.assertIn("История недоступна", output)
+                self.assertNotIn("Уникальных совпадений среди соседей /24", output)
 
 
 if __name__ == "__main__":
