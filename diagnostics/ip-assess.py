@@ -456,13 +456,14 @@ def print_human(result):
 
 
 AUTO_INDENT = "  "
-AUTO_HEADING_COLOR = "\033[38;5;116m"
+AUTO_HEADING_COLOR = "\033[1;96m"
 ANSI_RESET = "\033[0m"
 
 
 def print_auto_status(color, status):
     print()
     print(f"{AUTO_INDENT}{AUTO_HEADING_COLOR}VPN-соседи{ANSI_RESET}")
+    print()
     print(f"{AUTO_INDENT}\033[{color}m{status}{ANSI_RESET}")
 
 
@@ -473,11 +474,11 @@ def print_auto_summary(result, network):
     share = f"{100 * count / eligible:.1f}".replace(".", ",")
     own = "Наблюдался как VPN-выход" if own_match else "Совпадений нет"
     if own_match:
-        print_auto_status("0;31", "! Свой IP найден среди VPN-выходов")
+        print_auto_status("1;91", "! Свой IP найден среди VPN-выходов")
     elif count:
-        print_auto_status("1;33", "! Найдены совпадения у соседей")
+        print_auto_status("1;93", "! Найдены совпадения у соседей")
     else:
-        print_auto_status("38;5;114", "✓ В снимке совпадений нет")
+        print_auto_status("1;92", "✓ В снимке совпадений нет")
 
     rows = (
         ("Проверка", "Результат"),
@@ -488,24 +489,23 @@ def print_auto_summary(result, network):
     value_width = max(len(value) for _, value in rows)
     label_rule = "─" * (label_width + 2)
     value_rule = "─" * (value_width + 2)
-    border = "\033[38;5;242m"
-    separator = f"{border}│{ANSI_RESET}"
     print()
-    print(f"{AUTO_INDENT}{border}┌{label_rule}┬{value_rule}┐{ANSI_RESET}")
+    print(f"{AUTO_INDENT}┌{label_rule}┬{value_rule}┐")
     for index, (label, value) in enumerate(rows):
-        color = AUTO_HEADING_COLOR if index == 0 else ""
-        print(
-            f"{AUTO_INDENT}{separator} {color}{label:<{label_width}}{ANSI_RESET} "
-            f"{separator} {color}{value:<{value_width}}{ANSI_RESET} {separator}"
-        )
+        label = f"{label:<{label_width}}"
+        value = f"{value:<{value_width}}"
+        if index == 0:
+            label = f"{AUTO_HEADING_COLOR}{label}{ANSI_RESET}"
+            value = f"{AUTO_HEADING_COLOR}{value}{ANSI_RESET}"
+        print(f"{AUTO_INDENT}│ {label} │ {value} │")
         if index < len(rows) - 1:
-            print(f"{AUTO_INDENT}{border}├{label_rule}┼{value_rule}┤{ANSI_RESET}")
-    print(f"{AUTO_INDENT}{border}└{label_rule}┴{value_rule}┘{ANSI_RESET}")
+            print(f"{AUTO_INDENT}├{label_rule}┼{value_rule}┤")
+    print(f"{AUTO_INDENT}└{label_rule}┴{value_rule}┘")
 
     coverage = result["coverage"]
     date = stamp(coverage["last_observed_at"]).value.strftime("%d.%m.%Y")
     print()
-    print(f"{AUTO_INDENT}\033[38;5;249mИсточник: {coverage['source']} · {date} UTC{ANSI_RESET}")
+    print(f"{AUTO_INDENT}Источник: {coverage['source']} · {date} UTC")
     print()
 
 
@@ -559,7 +559,7 @@ def run():
                 print(json.dumps({"status": "insufficient_data", "message": "Данных недостаточно",
                                   "reason": str(exc)}, ensure_ascii=False))
             else:
-                print_auto_status("1;33", "! Данных недостаточно")
+                print_auto_status("1;93", "! Данных недостаточно")
                 print()
                 if args.details:
                     print(f"\033[0;31mПричина\033[0m: {exc}", file=sys.stderr)

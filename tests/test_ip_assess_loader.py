@@ -229,19 +229,20 @@ class IPLoaderTests(unittest.TestCase):
         self.assertEqual(self.urls, list(self.files))
         self.assertEqual(source_urls, list(files))
         lines = stdout.getvalue().splitlines()
-        self.assertEqual(len(lines), 14)
-        self.assertEqual([index for index, line in enumerate(lines) if not line], [0, 3, 11, 13])
+        self.assertEqual(len(lines), 15)
+        self.assertEqual([index for index, line in enumerate(lines) if not line], [0, 2, 4, 12, 14])
         self.assertTrue(all(line.startswith("  ") for line in lines if line))
-        self.assertEqual(lines[1], "  \033[38;5;116mVPN-соседи\033[0m")
-        self.assertIn("\033[1;33m! Найдены совпадения у соседей", lines[2])
-        self.assertTrue(lines[4].startswith("  \033[38;5;242m┌"))
-        self.assertIn("\033[38;5;116mПроверка", lines[5])
-        self.assertIn("\033[38;5;116mРезультат", lines[5])
-        self.assertIn("Свой IP", lines[7])
-        self.assertIn("Соседи /24", lines[9])
-        self.assertIn("1 из 253 (0,4%)", lines[9])
-        self.assertTrue(lines[12].startswith("  \033[38;5;249mИсточник: Kneta"))
-        table = [re.sub(r"\x1b\[[0-9;]*m", "", line) for line in lines[4:11]]
+        self.assertEqual(lines[1], "  \033[1;96mVPN-соседи\033[0m")
+        self.assertIn("\033[1;93m! Найдены совпадения у соседей", lines[3])
+        self.assertTrue(lines[5].startswith("  ┌"))
+        self.assertIn("\033[1;96mПроверка", lines[6])
+        self.assertIn("\033[1;96mРезультат", lines[6])
+        self.assertIn("Свой IP", lines[8])
+        self.assertIn("Соседи /24", lines[10])
+        self.assertIn("1 из 253 (0,4%)", lines[10])
+        self.assertTrue(lines[13].startswith("  Источник: Kneta"))
+        self.assertNotIn("\033[38;5;", stdout.getvalue())
+        table = [re.sub(r"\x1b\[[0-9;]*m", "", line) for line in lines[5:12]]
         self.assertEqual(len({len(line) for line in table}), 1)
         divider_columns = {max(index for index, char in enumerate(line[:-1])
                                if char in "┬│┼┴") for line in table}
@@ -276,7 +277,7 @@ class IPLoaderTests(unittest.TestCase):
                         runpy.run_path(str(script), run_name="__main__")
                 self.assertEqual(finished.exception.code, 2)
                 self.assertIn("HTTP 403", stderr.getvalue())
-                self.assertIn("\033[1;33m! Данных недостаточно", stdout.getvalue())
+                self.assertIn("\033[1;93m! Данных недостаточно", stdout.getvalue())
                 self.assertNotIn("0 из", stdout.getvalue())
 
     def test_auto_stale_or_future_only_log_is_not_a_negative_match(self):
@@ -347,7 +348,7 @@ class IPLoaderTests(unittest.TestCase):
             return stdout.getvalue()
 
         summary = run_auto()
-        self.assertIn("\033[0;31m! Свой IP найден среди VPN-выходов", summary)
+        self.assertIn("\033[1;91m! Свой IP найден среди VPN-выходов", summary)
         self.assertIn("Наблюдался как VPN-выход", summary)
         self.assertIn("2 из 253 (0,8%)", summary)
         self.assertIn("VPN Gate Monitor", summary)
@@ -355,12 +356,12 @@ class IPLoaderTests(unittest.TestCase):
         snapshots[reflector] = b"8.8.8.11"
         summary = run_auto()
         self.assertIn("Совпадений нет", summary)
-        self.assertIn("\033[1;33m! Найдены совпадения у соседей", summary)
+        self.assertIn("\033[1;93m! Найдены совпадения у соседей", summary)
 
         snapshots[reflector] = b"1.1.1.1"
         summary = run_auto()
         self.assertIn("0 из 253 (0,0%)", summary)
-        self.assertIn("\033[38;5;114m✓ В снимке совпадений нет", summary)
+        self.assertIn("\033[1;92m✓ В снимке совпадений нет", summary)
         self.assertEqual(fetched.count(reflector), 3)
 
         result = json.loads(run_auto("--json"))
