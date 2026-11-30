@@ -66,7 +66,8 @@ def run(args):
     with tempfile.TemporaryDirectory(prefix="server-tools-ip-") as folder:
         path = Path(folder) / SCRIPT
         path.write_bytes(script)
-        report("VERIFIED", "1;92", f"commit={commit} SHA256={digest}")
+        if "--auto" not in args or "--details" in args or "--json" in args:
+            report("VERIFIED", "1;92", f"commit={commit} SHA256={digest}")
         return subprocess.run([sys.executable, "-I", str(path), *args], check=False).returncode
 
 

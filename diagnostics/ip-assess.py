@@ -455,21 +455,44 @@ def print_human(result):
     print(f"Входных строк {result['input_rows']}. Строки после даты оценки {result['future_rows_skipped']}.")
 
 
+def print_auto_status(color, status):
+    print("\033[38;5;73mVPN-соседи\033[0m")
+    print(f"\033[{color}m{status}\033[0m")
+
+
 def print_auto_summary(result, network):
     own_match = bool(result["own"]["vpn_exit"])
     count = result["neighbors"]["known_recent_unique"]
     eligible = network.num_addresses - 2 - in_host_range(IPv4Address(result["ipv4"]), network)
     share = f"{100 * count / eligible:.1f}".replace(".", ",")
-    own = "наблюдался как VPN-выход" if own_match else "совпадений нет"
+    own = "Наблюдался как VPN-выход" if own_match else "Совпадений нет"
     if own_match:
-        assessment = "свой IP зафиксирован как VPN-выход"
+        print_auto_status("0;31", "! Свой IP найден среди VPN-выходов")
     elif count:
-        assessment = "есть косвенный сигнал по соседям"
+        print_auto_status("1;33", "! Найдены совпадения у соседей")
     else:
-        assessment = "в этом снимке сигналов нет"
+        print_auto_status("1;92", "✓ В снимке совпадений нет")
+
+    rows = (
+        ("Проверка", "Результат"),
+        ("Свой IP", own),
+        ("Соседи /24", f"{count} из {eligible} ({share}%)"),
+    )
+    label_width = max(len(label) for label, _ in rows)
+    value_width = max(len(value) for _, value in rows)
+    label_rule = "─" * (label_width + 2)
+    value_rule = "─" * (value_width + 2)
+    print()
+    print(f"┌{label_rule}┬{value_rule}┐")
+    for index, (label, value) in enumerate(rows):
+        print(f"│ {label:<{label_width}} │ {value:<{value_width}} │")
+        if index < len(rows) - 1:
+            print(f"├{label_rule}┼{value_rule}┤")
+    print(f"└{label_rule}┴{value_rule}┘")
+
     coverage = result["coverage"]
-    print(f"\033[38;5;73mСвой IP\033[0m: {own}. Соседи: {count} из {eligible} ({share}%). "
-          f"Источник: {coverage['source']}, {coverage['last_observed_at'][:10]} UTC. Оценка: {assessment}.")
+    date = stamp(coverage["last_observed_at"]).value.strftime("%d.%m.%Y")
+    print(f"Источник: {coverage['source']} · {date} UTC")
 
 
 def print_auto_details(result):
@@ -522,7 +545,7 @@ def run():
                 print(json.dumps({"status": "insufficient_data", "message": "Данных недостаточно",
                                   "reason": str(exc)}, ensure_ascii=False))
             else:
-                print("\033[1;33mДанных недостаточно\033[0m")
+                print_auto_status("1;33", "! Данных недостаточно")
                 if args.details:
                     print(f"\033[0;31mПричина\033[0m: {exc}", file=sys.stderr)
             parser.exit(2)

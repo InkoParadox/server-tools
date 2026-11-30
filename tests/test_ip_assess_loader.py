@@ -227,11 +227,24 @@ class IPLoaderTests(unittest.TestCase):
         self.assertEqual(finished.exception.code, 0)
         self.assertEqual(self.urls, list(self.files))
         self.assertEqual(source_urls, list(files))
-        self.assertIn("Соседи: 1 из 253 (0,4%)", stdout.getvalue())
-        self.assertIn("Источник: Kneta", stdout.getvalue())
+        lines = stdout.getvalue().splitlines()
+        self.assertIn("VPN-соседи", lines[0])
+        self.assertIn("\033[1;33m! Найдены совпадения у соседей", lines[1])
+        self.assertEqual(len({len(line) for line in lines[3:10]}), 1)
+        self.assertIn("Проверка", lines[4])
+        self.assertIn("Свой IP", lines[6])
+        self.assertIn("Соседи /24", lines[8])
+        self.assertIn("1 из 253 (0,4%)", lines[8])
+        self.assertIn("Источник: Kneta", lines[10])
+        self.assertEqual(len(lines), 11)
         self.assertNotIn("8.8.8.9", stdout.getvalue())
-        self.assertEqual(len(stdout.getvalue().splitlines()), 1)
-        self.assertIn("VERIFIED", stderr.getvalue())
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_auto_details_reports_verified_hash(self):
+        stderr = StringIO()
+        with patch.object(loader.subprocess, "run", return_value=Mock(returncode=0)), redirect_stderr(stderr):
+            self.assertEqual(loader.main(["--auto", "--details"]), 0)
+        self.assertIn(f"commit={COMMIT} SHA256={sha256(PAYLOAD).hexdigest()}", stderr.getvalue())
 
     def test_auto_unavailable_source_does_not_report_zero_matches(self):
         script = DIAGNOSTICS / loader.SCRIPT
@@ -254,7 +267,7 @@ class IPLoaderTests(unittest.TestCase):
                         runpy.run_path(str(script), run_name="__main__")
                 self.assertEqual(finished.exception.code, 2)
                 self.assertIn("HTTP 403", stderr.getvalue())
-                self.assertIn("Данных недостаточно", stdout.getvalue())
+                self.assertIn("\033[1;33m! Данных недостаточно", stdout.getvalue())
                 self.assertNotIn("0 из", stdout.getvalue())
 
     def test_auto_stale_or_future_only_log_is_not_a_negative_match(self):
@@ -325,20 +338,20 @@ class IPLoaderTests(unittest.TestCase):
             return stdout.getvalue()
 
         summary = run_auto()
-        self.assertIn("наблюдался как VPN-выход", summary)
+        self.assertIn("\033[0;31m! Свой IP найден среди VPN-выходов", summary)
+        self.assertIn("Наблюдался как VPN-выход", summary)
         self.assertIn("2 из 253 (0,8%)", summary)
         self.assertIn("VPN Gate Monitor", summary)
-        self.assertEqual(len(summary.splitlines()), 1)
 
         snapshots[reflector] = b"8.8.8.11"
         summary = run_auto()
-        self.assertIn("совпадений нет", summary)
-        self.assertIn("есть косвенный сигнал по соседям", summary)
+        self.assertIn("Совпадений нет", summary)
+        self.assertIn("\033[1;33m! Найдены совпадения у соседей", summary)
 
         snapshots[reflector] = b"1.1.1.1"
         summary = run_auto()
         self.assertIn("0 из 253 (0,0%)", summary)
-        self.assertIn("в этом снимке сигналов нет", summary)
+        self.assertIn("\033[1;92m✓ В снимке совпадений нет", summary)
         self.assertEqual(fetched.count(reflector), 3)
 
         result = json.loads(run_auto("--json"))
