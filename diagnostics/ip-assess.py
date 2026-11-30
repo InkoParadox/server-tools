@@ -410,7 +410,7 @@ def vpn_gate_history(address, network, as_of, current_rows, current_coverage):
             return current_rows, current_coverage
         try:
             return load_vpn_gate_snapshot(commit)
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
 
     dates = set()

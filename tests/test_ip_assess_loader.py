@@ -449,6 +449,21 @@ class IPLoaderTests(unittest.TestCase):
         self.assertEqual(requested.count(today), 1)
         self.assertEqual(requested.count(failed_day), 1)
 
+        summary_url = failed_day.replace("latest.json", "summary.json")
+        valid_summary = files[summary_url]
+        with self.subTest("archived timestamp overflows when converted to UTC"):
+            invalid_summary = json.loads(valid_summary)
+            invalid_summary["meta"]["fetched_at"] = "0001-01-01T00:00:00+01:00"
+            files[summary_url] = json.dumps(invalid_summary).encode()
+            partial_result = json.loads(auto("--json"))
+            partial_history = partial_result.pop("vpn_gate_history")
+            current_result = {key: value for key, value in result.items() if key != "vpn_gate_history"}
+            self.assertEqual(partial_result, current_result)
+            self.assertEqual(partial_history["status"], "partial")
+            self.assertEqual(partial_history["dates_utc"], sorted(set(history["dates_utc"]) - {"2026-11-29"}))
+            self.assertEqual(partial_history["neighbors"], {"8.8.8.12": "2026-11-28"})
+        files[summary_url] = valid_summary
+
         files[failed_day] = None
         output = auto()
         self.assertLess(output.index("0 из 253"), output.index("История VPN Gate Monitor за 7 дней"))
