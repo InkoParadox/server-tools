@@ -8,6 +8,7 @@ import importlib.util
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
+import re
 import runpy
 import shlex
 import subprocess
@@ -228,15 +229,23 @@ class IPLoaderTests(unittest.TestCase):
         self.assertEqual(self.urls, list(self.files))
         self.assertEqual(source_urls, list(files))
         lines = stdout.getvalue().splitlines()
-        self.assertIn("VPN-соседи", lines[0])
-        self.assertIn("\033[1;33m! Найдены совпадения у соседей", lines[1])
-        self.assertEqual(len({len(line) for line in lines[3:10]}), 1)
-        self.assertIn("Проверка", lines[4])
-        self.assertIn("Свой IP", lines[6])
-        self.assertIn("Соседи /24", lines[8])
-        self.assertIn("1 из 253 (0,4%)", lines[8])
-        self.assertIn("Источник: Kneta", lines[10])
-        self.assertEqual(len(lines), 11)
+        self.assertEqual(len(lines), 14)
+        self.assertEqual([index for index, line in enumerate(lines) if not line], [0, 3, 11, 13])
+        self.assertTrue(all(line.startswith("  ") for line in lines if line))
+        self.assertEqual(lines[1], "  \033[38;5;116mVPN-соседи\033[0m")
+        self.assertIn("\033[1;33m! Найдены совпадения у соседей", lines[2])
+        self.assertTrue(lines[4].startswith("  \033[38;5;242m┌"))
+        self.assertIn("\033[38;5;116mПроверка", lines[5])
+        self.assertIn("\033[38;5;116mРезультат", lines[5])
+        self.assertIn("Свой IP", lines[7])
+        self.assertIn("Соседи /24", lines[9])
+        self.assertIn("1 из 253 (0,4%)", lines[9])
+        self.assertTrue(lines[12].startswith("  \033[38;5;249mИсточник: Kneta"))
+        table = [re.sub(r"\x1b\[[0-9;]*m", "", line) for line in lines[4:11]]
+        self.assertEqual(len({len(line) for line in table}), 1)
+        divider_columns = {max(index for index, char in enumerate(line[:-1])
+                               if char in "┬│┼┴") for line in table}
+        self.assertEqual(len(divider_columns), 1)
         self.assertNotIn("8.8.8.9", stdout.getvalue())
         self.assertEqual(stderr.getvalue(), "")
 
@@ -351,7 +360,7 @@ class IPLoaderTests(unittest.TestCase):
         snapshots[reflector] = b"1.1.1.1"
         summary = run_auto()
         self.assertIn("0 из 253 (0,0%)", summary)
-        self.assertIn("\033[1;92m✓ В снимке совпадений нет", summary)
+        self.assertIn("\033[38;5;114m✓ В снимке совпадений нет", summary)
         self.assertEqual(fetched.count(reflector), 3)
 
         result = json.loads(run_auto("--json"))

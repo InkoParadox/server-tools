@@ -455,9 +455,15 @@ def print_human(result):
     print(f"Входных строк {result['input_rows']}. Строки после даты оценки {result['future_rows_skipped']}.")
 
 
+AUTO_INDENT = "  "
+AUTO_HEADING_COLOR = "\033[38;5;116m"
+ANSI_RESET = "\033[0m"
+
+
 def print_auto_status(color, status):
-    print("\033[38;5;73mVPN-соседи\033[0m")
-    print(f"\033[{color}m{status}\033[0m")
+    print()
+    print(f"{AUTO_INDENT}{AUTO_HEADING_COLOR}VPN-соседи{ANSI_RESET}")
+    print(f"{AUTO_INDENT}\033[{color}m{status}{ANSI_RESET}")
 
 
 def print_auto_summary(result, network):
@@ -471,7 +477,7 @@ def print_auto_summary(result, network):
     elif count:
         print_auto_status("1;33", "! Найдены совпадения у соседей")
     else:
-        print_auto_status("1;92", "✓ В снимке совпадений нет")
+        print_auto_status("38;5;114", "✓ В снимке совпадений нет")
 
     rows = (
         ("Проверка", "Результат"),
@@ -482,17 +488,25 @@ def print_auto_summary(result, network):
     value_width = max(len(value) for _, value in rows)
     label_rule = "─" * (label_width + 2)
     value_rule = "─" * (value_width + 2)
+    border = "\033[38;5;242m"
+    separator = f"{border}│{ANSI_RESET}"
     print()
-    print(f"┌{label_rule}┬{value_rule}┐")
+    print(f"{AUTO_INDENT}{border}┌{label_rule}┬{value_rule}┐{ANSI_RESET}")
     for index, (label, value) in enumerate(rows):
-        print(f"│ {label:<{label_width}} │ {value:<{value_width}} │")
+        color = AUTO_HEADING_COLOR if index == 0 else ""
+        print(
+            f"{AUTO_INDENT}{separator} {color}{label:<{label_width}}{ANSI_RESET} "
+            f"{separator} {color}{value:<{value_width}}{ANSI_RESET} {separator}"
+        )
         if index < len(rows) - 1:
-            print(f"├{label_rule}┼{value_rule}┤")
-    print(f"└{label_rule}┴{value_rule}┘")
+            print(f"{AUTO_INDENT}{border}├{label_rule}┼{value_rule}┤{ANSI_RESET}")
+    print(f"{AUTO_INDENT}{border}└{label_rule}┴{value_rule}┘{ANSI_RESET}")
 
     coverage = result["coverage"]
     date = stamp(coverage["last_observed_at"]).value.strftime("%d.%m.%Y")
-    print(f"Источник: {coverage['source']} · {date} UTC")
+    print()
+    print(f"{AUTO_INDENT}\033[38;5;249mИсточник: {coverage['source']} · {date} UTC{ANSI_RESET}")
+    print()
 
 
 def print_auto_details(result):
@@ -546,6 +560,7 @@ def run():
                                   "reason": str(exc)}, ensure_ascii=False))
             else:
                 print_auto_status("1;33", "! Данных недостаточно")
+                print()
                 if args.details:
                     print(f"\033[0;31mПричина\033[0m: {exc}", file=sys.stderr)
             parser.exit(2)
