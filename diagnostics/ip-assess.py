@@ -1,4 +1,4 @@
-"""Assess an IPv4 and its neighbors using local snapshots or a public Kneta log."""
+"""Пассивная сверка IPv4 и соседей с наблюдениями VPN-выходов."""
 
 import argparse
 from collections import defaultdict
@@ -6,7 +6,7 @@ import csv
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address
 import json
 from pathlib import Path
 import re
@@ -22,6 +22,9 @@ V27_SCHEMA = "mist-v27-result/v1"
 KNETA_FIELDS = {"run_id", "job_id", "checker_index", "observed_at_utc", "protocol", "exit_ipv4"}
 TUNNEL_PROTOCOLS = {"vless", "vmess", "trojan", "ss", "hysteria2", "wireguard", "openvpn", "sstp", "ikev2"}
 KNETA_API = "https://api.github.com/repos/koffecito/Kneta/actions"
+VPN_GATE_REPO = "onlyactions/vpngate-monitor"
+VPN_GATE_REF = f"https://api.github.com/repos/{VPN_GATE_REPO}/git/ref/heads/main"
+VPN_GATE_RAW = f"https://raw.githubusercontent.com/{VPN_GATE_REPO}"
 KNETA_EXIT = re.compile(
     r"^(\S+) \[xray (\d+)\] OK\s+(?:\([^)]*\)\s+)*([a-z0-9]+)://\S+\s+([0-9.]+) \| [A-Z]{2}\s*$"
 )
@@ -138,7 +141,7 @@ class HTTPSRedirects(HTTPRedirectHandler):
 
 def download(url, limit, *, allow_redirect=False):
     opener = build_opener(ProxyHandler({}), HTTPSRedirects(allow_redirect))
-    request = Request(url, headers={"User-Agent": "mist-ip-assess"})
+    request = Request(url, headers={"User-Agent": "mist-ip-assess", "Cache-Control": "no-cache"})
     with opener.open(request, timeout=15) as response:
         data = response.read(limit + 1)
         size = response.headers.get("Content-Length")
@@ -194,6 +197,75 @@ def public_kneta():
         "last_observed_at": iso(max(row.observed_at for row in rows)),
     }
     return rows, coverage
+
+
+def public_vpn_gate():
+    try:
+        ref = json.loads(download(VPN_GATE_REF, 64 * 1024))
+        commit = ref["object"]["sha"]
+        if (ref["ref"] != "refs/heads/main" or ref["object"]["type"] != "commit"
+                or not re.fullmatch(r"[0-9a-f]{40}", commit)):
+            raise ValueError("неверный идентификатор снимка")
+        base = f"{VPN_GATE_RAW}/{commit}/data"
+        summary = json.loads(download(f"{base}/summary.json", 64 * 1024))
+        snapshot = json.loads(download(f"{base}/latest.json", 16 * 1024 * 1024))
+        started = stamp(summary["meta"]["fetched_at"])
+        finished = stamp(summary["run"]["generated_at"])
+        if (started > finished or not isinstance(snapshot, list)
+                or len(snapshot) != summary["tested"] or summary["untested"] != 0):
+            raise ValueError("дата или объём снимка не согласованы со сводкой")
+
+        reference = f"https://github.com/{VPN_GATE_REPO}/blob/{commit}/data/latest.json"
+        rows = []
+        successes = 0
+        for item in snapshot:
+            test = item["test"]
+            if type(test["alive"]) is not bool:
+                raise ValueError("неизвестный статус туннеля")
+            if not test["alive"]:
+                continue
+            successes += 1
+            # The reachability address in item["IP"] can differ from the measured exit.
+            exit_ip = test["exit_ip"]
+            if not isinstance(exit_ip, str):
+                raise ValueError("отсутствует измеренный IP выхода")
+            if ":" in exit_ip:
+                IPv6Address(exit_ip)  # Validate without adding IPv6 to the IPv4 sample.
+                continue
+            address = IPv4Address(exit_ip)
+            if not address.is_global or address.is_multicast:
+                raise ValueError("измеренный IPv4 не является публичным")
+            rows.append(Observation("vpn_exit", "VPN Gate Monitor", started, address,
+                                    protocol="openvpn", reference=reference))
+        if successes != summary["alive"]:
+            raise ValueError("число успешных тестов не согласовано со сводкой")
+    except HTTPError as error:
+        raise ValueError(f"VPN Gate Monitor недоступен: HTTP {error.code}") from None
+    except (OSError, HTTPException, KeyError, TypeError, ValueError):
+        raise ValueError("не удалось получить и сверить снимок VPN Gate Monitor") from None
+    if not rows:
+        raise ValueError("в VPN Gate Monitor нет подтверждённых выходов IPv4")
+    # Only the run interval is published. Use its start to test freshness conservatively.
+    return rows, {"source": "VPN Gate Monitor", "commit": commit,
+                  "first_observed_at": iso(started), "last_observed_at": iso(finished)}
+
+
+def fresh_public_observations(days):
+    failures = []
+    for fetch in (public_kneta, public_vpn_gate):
+        try:
+            rows, coverage = fetch()
+            as_of = Timestamp(datetime.now(timezone.utc))
+            cutoff = as_of.before(days)
+            last = coverage["last_observed_at"]
+            if stamp(last) > as_of or not any(cutoff <= row.observed_at <= as_of for row in rows):
+                raise ValueError(f"нет свежих наблюдений {coverage['source']}, последняя дата {last}")
+            if failures:
+                coverage["source_failures"] = failures
+            return rows, coverage, as_of
+        except ValueError as error:
+            failures.append(str(error))
+    raise ValueError("; ".join(failures))
 
 
 def read_json(path):
@@ -383,16 +455,39 @@ def print_human(result):
     print(f"Входных строк {result['input_rows']}. Строки после даты оценки {result['future_rows_skipped']}.")
 
 
-def print_auto_coverage(coverage):
-    print(f"\033[38;5;73mИсходящий IPv4 ноды · источник ipify\033[0m")
-    print(f"\033[1;33mKneta · прогон {coverage['run_id']} · "
-          f"{coverage['first_observed_at']} - {coverage['last_observed_at']}\033[0m")
+def print_auto_summary(result, network):
+    own_match = bool(result["own"]["vpn_exit"])
+    count = result["neighbors"]["known_recent_unique"]
+    eligible = network.num_addresses - 2 - in_host_range(IPv4Address(result["ipv4"]), network)
+    share = f"{100 * count / eligible:.1f}".replace(".", ",")
+    own = "наблюдался как VPN-выход" if own_match else "совпадений нет"
+    if own_match:
+        assessment = "свой IP зафиксирован как VPN-выход"
+    elif count:
+        assessment = "есть косвенный сигнал по соседям"
+    else:
+        assessment = "в этом снимке сигналов нет"
+    coverage = result["coverage"]
+    print(f"\033[38;5;73mСвой IP\033[0m: {own}. Соседи: {count} из {eligible} ({share}%). "
+          f"Источник: {coverage['source']}, {coverage['last_observed_at'][:10]} UTC. Оценка: {assessment}.")
+
+
+def print_auto_details(result):
+    coverage = result["coverage"]
+    version = (f"прогон {coverage['run_id']}" if "run_id" in coverage
+               else f"снимок {coverage['commit']}")
+    print(f"\033[1;33m{coverage['source']} · {version} · "
+          f"{coverage['first_observed_at']} — {coverage['last_observed_at']}\033[0m")
+    for failure in coverage.get("source_failures", []):
+        print(f"\033[1;33mРезервный источник\033[0m: {failure}", file=sys.stderr)
+    print_human(result)
 
 
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ipv4", type=IPv4Address, nargs="?")
-    parser.add_argument("--auto", action="store_true", help="определить IPv4 и загрузить свежий публичный журнал Kneta")
+    parser.add_argument("--auto", action="store_true", help="определить IPv4 и загрузить свежие публичные наблюдения")
+    parser.add_argument("--details", action="store_true", help="показать подробности автоматической сверки")
     parser.add_argument("--neighbors", type=IPv4Network)
     parser.add_argument("--kneta", type=Path, action="append", default=[])
     parser.add_argument("--snapshot", type=Path, action="append", default=[])
@@ -404,39 +499,43 @@ def run():
     if args.auto == (args.ipv4 is not None):
         parser.error("укажите один IPv4 или --auto")
     if args.auto and (args.neighbors or args.kneta or args.snapshot or args.v27 or args.as_of):
-        parser.error("--auto использует диапазон /24 и текущий журнал Kneta")
+        parser.error("--auto использует диапазон /24 и текущие публичные наблюдения")
     if args.max_age_days < 0:
         parser.error("окно давности не может быть отрицательным")
     try:
         if args.auto:
             address = detect_ipv4()
-            data, coverage = public_kneta()
+            data, coverage, as_of = fresh_public_observations(args.max_age_days)
         else:
             address = args.ipv4
             data = (row for paths, reader in ((args.kneta, load_kneta), (args.snapshot, load_json))
                     for path in paths for row in reader(path))
             coverage = None
+            as_of = args.as_of or Timestamp(datetime.now(timezone.utc))
         network = args.neighbors or IPv4Network(f"{address}/24", strict=False)
         if address not in network:
             parser.error("IP должен входить в диапазон")
-        as_of = args.as_of or Timestamp(datetime.now(timezone.utc))
-        if coverage:
-            cutoff = as_of.before(args.max_age_days)
-            if not any(cutoff <= item.observed_at <= as_of for item in data):
-                last = coverage["last_observed_at"]
-                raise ValueError(f"нет свежих наблюдений Kneta в заданном окне, последняя запись {last}")
         result = assess(address, network, data, as_of, args.max_age_days, args.v27)
     except (KeyError, TypeError, ValueError, OSError, OverflowError) as exc:
         if args.auto:
-            parser.exit(2, f"\033[0;31mСТОП\033[0m: {exc}\n")
+            if args.json:
+                print(json.dumps({"status": "insufficient_data", "message": "Данных недостаточно",
+                                  "reason": str(exc)}, ensure_ascii=False))
+            else:
+                print("\033[1;33mДанных недостаточно\033[0m")
+                if args.details:
+                    print(f"\033[0;31mПричина\033[0m: {exc}", file=sys.stderr)
+            parser.exit(2)
         parser.exit(2, f"Ошибка входных данных: {exc}\n")
     if coverage:
         result["coverage"] = coverage
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif args.auto:
+        print_auto_summary(result, network)
+        if args.details:
+            print_auto_details(result)
     else:
-        if coverage:
-            print_auto_coverage(coverage)
         print_human(result)
 
 

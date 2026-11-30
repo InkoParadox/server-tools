@@ -227,11 +227,10 @@ class IPLoaderTests(unittest.TestCase):
         self.assertEqual(finished.exception.code, 0)
         self.assertEqual(self.urls, list(self.files))
         self.assertEqual(source_urls, list(files))
-        self.assertIn("8.8.8.8 · срез 8.8.8.0/24", stdout.getvalue())
-        self.assertIn("VPN-выходы у соседей · 1", stdout.getvalue())
-        self.assertIn("8.8.8.9", stdout.getvalue())
-        self.assertNotIn("8.8.8.10", stdout.getvalue())
-        self.assertIn("Kneta · прогон 123", stdout.getvalue())
+        self.assertIn("Соседи: 1 из 253 (0,4%)", stdout.getvalue())
+        self.assertIn("Источник: Kneta", stdout.getvalue())
+        self.assertNotIn("8.8.8.9", stdout.getvalue())
+        self.assertEqual(len(stdout.getvalue().splitlines()), 1)
         self.assertIn("VERIFIED", stderr.getvalue())
 
     def test_auto_unavailable_source_does_not_report_zero_matches(self):
@@ -249,14 +248,14 @@ class IPLoaderTests(unittest.TestCase):
                     raise HTTPError(url, 403, "unavailable", {}, None)
 
                 with (patch("urllib.request.build_opener", return_value=Mock(open=open_fixture)),
-                      patch.object(sys, "argv", [str(script), "--auto"]),
+                      patch.object(sys, "argv", [str(script), "--auto", "--details"]),
                       redirect_stdout(stdout), redirect_stderr(stderr)):
                     with self.assertRaises(SystemExit) as finished:
                         runpy.run_path(str(script), run_name="__main__")
                 self.assertEqual(finished.exception.code, 2)
-                self.assertIn("СТОП", stderr.getvalue())
                 self.assertIn("HTTP 403", stderr.getvalue())
-                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn("Данных недостаточно", stdout.getvalue())
+                self.assertNotIn("0 из", stdout.getvalue())
 
     def test_auto_stale_or_future_only_log_is_not_a_negative_match(self):
         script = DIAGNOSTICS / loader.SCRIPT
@@ -267,15 +266,98 @@ class IPLoaderTests(unittest.TestCase):
                 observation = run.__globals__["kneta_observation"](123, 456, 1, stamp, "vless", "8.8.8.9")
                 fixture = {
                     "detect_ipv4": lambda: address,
-                    "public_kneta": lambda: ([observation], {"last_observed_at": stamp}),
+                    "public_kneta": lambda: ([observation], {"source": "Kneta", "last_observed_at": stamp}),
+                    "public_vpn_gate": Mock(side_effect=ValueError("резерв недоступен")),
                 }
                 stderr = StringIO()
-                with (patch.dict(run.__globals__, fixture), patch.object(sys, "argv", [str(script), "--auto"]),
-                      redirect_stderr(stderr)):
+                stdout = StringIO()
+                with (patch.dict(run.__globals__, fixture),
+                      patch.object(sys, "argv", [str(script), "--auto", "--details"]),
+                      redirect_stderr(stderr), redirect_stdout(stdout)):
                     with self.assertRaises(SystemExit) as finished:
                         run()
                 self.assertEqual(finished.exception.code, 2)
                 self.assertIn("нет свежих наблюдений Kneta", stderr.getvalue())
+                self.assertIn("Данных недостаточно", stdout.getvalue())
+                self.assertNotIn("0 из", stdout.getvalue())
+
+    def test_auto_403_uses_pinned_vpn_gate_observations_and_rechecks_changed_ipv4(self):
+        script = DIAGNOSTICS / loader.SCRIPT
+        current = datetime.now(timezone.utc).isoformat()
+        gate = "https://raw.githubusercontent.com/onlyactions/vpngate-monitor/" + COMMIT + "/data"
+        api = "https://api.github.com/repos/koffecito/Kneta/actions"
+        reflector = "https://api.ipify.org"
+        snapshots = {
+            reflector: b"8.8.8.8",
+            f"{api}/workflows/check-proxies.yml/runs?branch=main&status=success&per_page=1": json.dumps({
+                "workflow_runs": [{"path": ".github/workflows/check-proxies.yml", "head_branch": "main",
+                                   "status": "completed", "conclusion": "success", "id": 123}]
+            }).encode(),
+            f"{api}/runs/123/jobs": b'{"jobs":[{"name":"check","conclusion":"success","id":456}]}',
+            "https://api.github.com/repos/onlyactions/vpngate-monitor/git/ref/heads/main": ref(),
+            f"{gate}/summary.json": json.dumps({"meta": {"fetched_at": current}, "run": {"generated_at": current},
+                                                "tested": 6, "alive": 5, "untested": 0}).encode(),
+            f"{gate}/latest.json": json.dumps([
+                {"IP": "8.8.8.10", "test": {"alive": alive, "exit_ip": ip}}
+                for alive, ip in ((True, "8.8.8.8"), (True, "8.8.8.9"), (True, "8.8.8.9"),
+                                  (True, "8.8.8.12"), (True, "2606:4700:4700::1111"), (False, "8.8.8.13"))
+            ]).encode(),
+        }
+        fetched = []
+
+        def open_fixture(request, timeout):
+            url = request.full_url
+            fetched.append(url)
+            if url == f"{api}/jobs/456/logs":
+                raise HTTPError(url, 403, "unavailable", {"X-RateLimit-Remaining": "53"}, None)
+            return Response(snapshots[url], url)
+
+        def run_auto(*args, status=None):
+            stdout = StringIO()
+            with (patch("urllib.request.build_opener", return_value=Mock(open=open_fixture)),
+                  patch.object(sys, "argv", [str(script), "--auto", *args]), redirect_stdout(stdout)):
+                if status is None:
+                    runpy.run_path(str(script), run_name="__main__")
+                else:
+                    with self.assertRaises(SystemExit) as failed:
+                        runpy.run_path(str(script), run_name="__main__")
+                    self.assertEqual(failed.exception.code, status)
+            return stdout.getvalue()
+
+        summary = run_auto()
+        self.assertIn("наблюдался как VPN-выход", summary)
+        self.assertIn("2 из 253 (0,8%)", summary)
+        self.assertIn("VPN Gate Monitor", summary)
+        self.assertEqual(len(summary.splitlines()), 1)
+
+        snapshots[reflector] = b"8.8.8.11"
+        summary = run_auto()
+        self.assertIn("совпадений нет", summary)
+        self.assertIn("есть косвенный сигнал по соседям", summary)
+
+        snapshots[reflector] = b"1.1.1.1"
+        summary = run_auto()
+        self.assertIn("0 из 253 (0,0%)", summary)
+        self.assertIn("в этом снимке сигналов нет", summary)
+        self.assertEqual(fetched.count(reflector), 3)
+
+        result = json.loads(run_auto("--json"))
+        self.assertEqual(result["ipv4"], "1.1.1.1")
+        self.assertEqual(result["neighbors_cidr"], "1.1.1.0/24")
+        self.assertEqual(result["input_rows"], 4)
+        self.assertEqual(result["coverage"]["source_failures"], ["журнал Kneta недоступен: HTTP 403"])
+
+        stale = json.loads(snapshots[f"{gate}/summary.json"])
+        stale["meta"]["fetched_at"] = stale["run"]["generated_at"] = "2000-01-01T00:00:00Z"
+        snapshots[f"{gate}/summary.json"] = json.dumps(stale).encode()
+        failure = json.loads(run_auto("--json", status=2))
+        self.assertEqual(failure["status"], "insufficient_data")
+        self.assertIn("нет свежих наблюдений VPN Gate Monitor", failure["reason"])
+
+        snapshots[f"{gate}/latest.json"] = b"[]"
+        failure = json.loads(run_auto("--json", status=2))
+        self.assertEqual(failure["message"], "Данных недостаточно")
+        self.assertIn("не удалось получить и сверить снимок VPN Gate Monitor", failure["reason"])
 
 
 if __name__ == "__main__":
