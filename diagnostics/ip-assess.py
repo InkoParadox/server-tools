@@ -583,32 +583,77 @@ def print_auto_summary(result, network):
     print()
 
 
-def print_auto_details(result):
+def print_auto_details(result, network):
+    history = result["vpn_gate_history"]
+    available = history["status"] != "unavailable"
+    own_current = bool(result["own"]["vpn_exit"])
+    own_history = history.get("own_last_seen_utc")
+    count = result["neighbors"]["known_recent_unique"]
+    historical_count = len(history.get("neighbors", {}))
+    eligible = network.num_addresses - 2 - in_host_range(IPv4Address(result["ipv4"]), network)
+
+    if own_current or own_history:
+        print_auto_status("1;91", "! Свой IP найден среди VPN-выходов")
+    elif count or historical_count:
+        print_auto_status("1;93", "! Найдены совпадения у соседей")
+    elif not available:
+        print_auto_status("1;93", "! В снимке совпадений нет, история недоступна")
+    elif history["status"] == "partial":
+        print_auto_status("1;93", "! Совпадений нет, история неполная")
+    else:
+        print_auto_status("1;92", "✓ Совпадений нет")
+
+    def neighbors(value):
+        share = f"{100 * value / eligible:.1f}".replace(".", ",")
+        return f"{value} из {eligible} ({share}%)"
+
+    left = (("Проверка", "Результат"),
+            ("Свой IP", "Найден" if own_current else "Совпадений нет"),
+            ("Соседи /24", neighbors(count)))
+    right = (("Проверка", "Результат"),
+             ("Свой IP", ("Найден" if own_history else "Совпадений нет") if available else "Данных нет"),
+             ("Соседи /24", neighbors(historical_count) if available else "Данных нет"))
+    widths = tuple(max(len(row[column]) for row in (*left, *right)) for column in (0, 1))
+
+    def table(rows):
+        rules = tuple("─" * (width + 2) for width in widths)
+        lines = [f"┌{rules[0]}┬{rules[1]}┐"]
+        for index, row in enumerate(rows):
+            cells = [f"{cell:<{width}}" for cell, width in zip(row, widths)]
+            if index == 0:
+                cells = [f"{AUTO_HEADING_COLOR}{cell}{ANSI_RESET}" for cell in cells]
+            lines.append(f"│ {cells[0]} │ {cells[1]} │")
+            if index < len(rows) - 1:
+                lines.append(f"├{rules[0]}┼{rules[1]}┤")
+        lines.append(f"└{rules[0]}┴{rules[1]}┘")
+        return lines
+
+    table_width = sum(widths) + 7
+    print()
+    print(f"{AUTO_INDENT}{AUTO_HEADING_COLOR}{'Последний снимок':<{table_width}}"
+          f"    За {HISTORY_DAYS} дней{ANSI_RESET}")
+    for left_line, right_line in zip(table(left), table(right)):
+        print(f"{AUTO_INDENT}{left_line}    {right_line}")
+
     coverage = result["coverage"]
-    version = (f"прогон {coverage['run_id']}" if "run_id" in coverage
-               else f"снимок {coverage['commit']}")
-    print(f"\033[1;33m{coverage['source']} · {version} · "
-          f"{coverage['first_observed_at']} — {coverage['last_observed_at']}\033[0m")
-    for failure in coverage.get("source_failures", []):
-        print(f"\033[1;33mРезервный источник\033[0m: {failure}", file=sys.stderr)
-    print_human(result)
-
-
-def print_vpn_gate_history(history):
-    print(f"\n{AUTO_HEADING_COLOR}История VPN Gate Monitor за {HISTORY_DAYS} дней{ANSI_RESET}")
-    if history["status"] == "unavailable":
-        print("\033[1;33mИстория недоступна\033[0m")
-        return
-    if history["status"] == "partial":
-        print("\033[1;33mИстория неполная\033[0m")
-    dates = history["dates_utc"]
-    print(f"Дни со снимками: {len(dates)} из {HISTORY_DAYS} (UTC: {', '.join(dates)})")
-    own = history["own_last_seen_utc"]
-    print(f"Свой IP: найден, последнее наблюдение {own} UTC" if own else "Свой IP: совпадений в истории нет")
-    neighbors = history["neighbors"]
-    print(f"Уникальных совпадений среди соседей /24: {len(neighbors)}")
-    for ip, seen in neighbors.items():
-        print(f"  {ip} · последнее наблюдение {seen} UTC")
+    date = stamp(coverage["last_observed_at"]).value.strftime("%d.%m.%Y")
+    print()
+    print(f"{AUTO_INDENT}{coverage['source']} · Снимок {date} UTC")
+    days = len(history["dates_utc"])
+    history_note = f"История: {days} из {HISTORY_DAYS} дней UTC"
+    if coverage["source"] != "VPN Gate Monitor":
+        history_note = "VPN Gate Monitor · " + history_note
+    if not available:
+        history_note += " · История недоступна"
+    elif history["status"] == "partial":
+        history_note += " · История неполная"
+    color = "\033[1;33m" if history["status"] != "complete" else ""
+    print(f"{AUTO_INDENT}{color}{history_note}{ANSI_RESET}")
+    if own_history:
+        print(f"{AUTO_INDENT}Свой IP · последнее наблюдение {own_history} UTC")
+    for ip, seen in history.get("neighbors", {}).items():
+        print(f"{AUTO_INDENT}{ip} · последнее наблюдение {seen} UTC")
+    print()
 
 
 def run():
@@ -659,13 +704,9 @@ def run():
     if coverage:
         result["coverage"] = coverage
     if args.auto and args.details:
-        if not args.json:
-            print_auto_summary(result, network)
-            print_auto_details(result)
-            sys.stdout.flush()
         result["vpn_gate_history"] = vpn_gate_history(address, network, as_of, data, coverage)
         if not args.json:
-            print_vpn_gate_history(result["vpn_gate_history"])
+            print_auto_details(result, network)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     elif args.auto:

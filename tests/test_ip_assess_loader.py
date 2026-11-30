@@ -251,10 +251,13 @@ class IPLoaderTests(unittest.TestCase):
         self.assertNotIn("8.8.8.9", stdout.getvalue())
         self.assertEqual(stderr.getvalue(), "")
 
-    def test_auto_details_reports_verified_hash(self):
+    def test_auto_details_hides_verified_hash_but_json_keeps_it(self):
         stderr = StringIO()
         with patch.object(loader.subprocess, "run", return_value=Mock(returncode=0)), redirect_stderr(stderr):
             self.assertEqual(loader.main(["--auto", "--details"]), 0)
+        self.assertEqual(stderr.getvalue(), "")
+        with patch.object(loader.subprocess, "run", return_value=Mock(returncode=0)), redirect_stderr(stderr):
+            self.assertEqual(loader.main(["--auto", "--details", "--json"]), 0)
         self.assertIn(f"commit={COMMIT} SHA256={sha256(PAYLOAD).hexdigest()}", stderr.getvalue())
 
     def test_auto_unavailable_source_does_not_report_zero_matches(self):
@@ -449,6 +452,24 @@ class IPLoaderTests(unittest.TestCase):
         self.assertEqual(requested.count(today), 1)
         self.assertEqual(requested.count(failed_day), 1)
 
+        output = auto()
+        self.assertIn("\033[1;91m! Свой IP найден среди VPN-выходов", output)
+        self.assertIn("Последний снимок", output)
+        self.assertIn("За 7 дней", output)
+        self.assertIn("История: 7 из 7 дней UTC", output)
+        self.assertIn("Свой IP · последнее наблюдение 2026-11-28 UTC", output)
+        clean_lines = re.sub(r"\x1b\[[0-9;]*m", "", output).splitlines()
+        table_lines = [line for line in clean_lines if line.startswith(("  ┌", "  │", "  ├", "  └"))]
+        self.assertEqual(len(table_lines), 7)
+        self.assertEqual(len({len(line) for line in table_lines}), 1)
+        own_line, peers_line = table_lines[3], table_lines[5]
+        self.assertLess(own_line.index("Совпадений нет"), own_line.index("Найден"))
+        self.assertLess(peers_line.index("0 из 253"), peers_line.index("1 из 253"))
+        self.assertEqual(table_lines[0].count("┌"), 2)
+        self.assertNotIn(commits[0], output)
+        self.assertNotIn("Входных строк", output)
+        self.assertNotIn("Доступность V27", output)
+
         summary_url = failed_day.replace("latest.json", "summary.json")
         valid_summary = files[summary_url]
         with self.subTest("archived timestamp overflows when converted to UTC"):
@@ -466,12 +487,8 @@ class IPLoaderTests(unittest.TestCase):
 
         files[failed_day] = None
         output = auto()
-        self.assertLess(output.index("0 из 253"), output.index("История VPN Gate Monitor за 7 дней"))
+        self.assertLess(output.index("0 из 253"), output.index("История: 6 из 7 дней UTC"))
         self.assertIn("История неполная", output)
-        dates_line, = [line for line in output.splitlines() if line.startswith("Дни со снимками")]
-        self.assertIn("6 из 7", dates_line)
-        self.assertIn("2026-11-30", dates_line)
-        self.assertNotIn("2026-11-29", dates_line)
         self.assertIn("8.8.8.12 · последнее наблюдение 2026-11-28 UTC", output)
 
         for index in (None, b"[]", b"{}", json.dumps([{"sha": commits[1]}]).encode()):
@@ -480,7 +497,37 @@ class IPLoaderTests(unittest.TestCase):
                 output = auto()
                 self.assertIn("0 из 253", output)
                 self.assertIn("История недоступна", output)
+                self.assertIn("Данных нет", output)
+                self.assertNotIn("\033[1;92m", output)
                 self.assertNotIn("Уникальных совпадений среди соседей /24", output)
+
+    def test_two_tables_keep_periods_and_sources_separate(self):
+        namespace = runpy.run_path(str(DIAGNOSTICS / loader.SCRIPT))
+        render = namespace["print_auto_details"]
+        result = {
+            "ipv4": "192.0.2.10", "own": {"vpn_exit": []},
+            "neighbors": {"known_recent_unique": 0},
+            "coverage": {"source": "Kneta", "last_observed_at": "2026-11-30T12:00:00Z"},
+        }
+        for status, own, peers, expected_color in (
+            ("complete", None, {}, "1;92"),
+            ("partial", None, {}, "1;93"),
+            ("complete", None, {"192.0.2.12": "2026-11-29"}, "1;93"),
+            ("complete", "2026-11-29", {}, "1;91"),
+        ):
+            with self.subTest(status=status, own=own, peers=peers):
+                result["vpn_gate_history"] = {
+                    "status": status, "dates_utc": ["2026-11-30"],
+                    "own_last_seen_utc": own, "neighbors": peers,
+                }
+                output = StringIO()
+                with redirect_stdout(output):
+                    render(result, namespace["IPv4Network"]("192.0.2.0/24"))
+                text = output.getvalue()
+                self.assertIn(f"\033[{expected_color}m", text)
+                self.assertIn("Kneta · Снимок 30.11.2026 UTC", text)
+                self.assertIn("VPN Gate Monitor · История:", text)
+                self.assertEqual("История неполная" in text, status == "partial")
 
 
 if __name__ == "__main__":
