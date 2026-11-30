@@ -1,15 +1,18 @@
-"""Local-only assessment of one IPv4 and a bounded neighbor range."""
+"""Assess an IPv4 and its neighbors using local snapshots or a public Kneta log."""
 
 import argparse
 from collections import defaultdict
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 from ipaddress import IPv4Address, IPv4Network
 import json
 from pathlib import Path
 import re
 import sys
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 NO_DATA = "данных нет"
@@ -18,6 +21,11 @@ OBSERVATION_SCHEMA = "mist-ip-observations/v1"
 V27_SCHEMA = "mist-v27-result/v1"
 KNETA_FIELDS = {"run_id", "job_id", "checker_index", "observed_at_utc", "protocol", "exit_ipv4"}
 TUNNEL_PROTOCOLS = {"vless", "vmess", "trojan", "ss", "hysteria2", "wireguard", "openvpn", "sstp", "ikev2"}
+KNETA_API = "https://api.github.com/repos/koffecito/Kneta/actions"
+KNETA_EXIT = re.compile(
+    r"^(\S+) \[xray (\d+)\] OK\s+(?:\([^)]*\)\s+)*([a-z0-9]+)://\S+\s+([0-9.]+) \| [A-Z]{2}\s*$"
+)
+IPV4_REFLECTOR = "https://api.ipify.org"
 V27_MEANINGS = {
     "CONNECTED": "TCP-соединение с указанным слушателем установлено из этой точки",
     "FAILED": "TCP-соединение из этой точки не установилось в указанное время",
@@ -96,6 +104,16 @@ class Observation:
         return result
 
 
+def kneta_observation(run_id, job_id, index, observed_at, protocol, exit_ipv4):
+    if min(run_id, job_id, index) < 1 or protocol not in TUNNEL_PROTOCOLS:
+        raise ValueError("неверный идентификатор или протокол Kneta")
+    return Observation(
+        "vpn_exit", "Kneta", stamp(observed_at), IPv4Address(exit_ipv4), protocol=protocol,
+        reference=f"https://github.com/koffecito/Kneta/actions/runs/{run_id}/job/{job_id}",
+        detail=f"Xray OK #{index}",
+    )
+
+
 def load_kneta(path):
     with path.open(encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
@@ -104,13 +122,78 @@ def load_kneta(path):
         for row in reader:
             if None in row or None in row.values():
                 raise ValueError("неполная строка или лишнее поле Kneta")
-            run_id, job_id, checker_index = (int(row[key]) for key in ("run_id", "job_id", "checker_index"))
-            if min(run_id, job_id, checker_index) < 1 or row["protocol"] not in TUNNEL_PROTOCOLS:
-                raise ValueError("неверный идентификатор или протокол Kneta")
-            yield Observation("vpn_exit", "Kneta", stamp(row["observed_at_utc"]), IPv4Address(row["exit_ipv4"]),
-                              protocol=row["protocol"],
-                              reference=f"https://github.com/koffecito/Kneta/actions/runs/{run_id}/job/{job_id}",
-                              detail=f"Xray OK #{checker_index}")
+            yield kneta_observation(int(row["run_id"]), int(row["job_id"]), int(row["checker_index"]),
+                                    row["observed_at_utc"], row["protocol"], row["exit_ipv4"])
+
+
+class HTTPSRedirects(HTTPRedirectHandler):
+    def __init__(self, allowed):
+        self.allowed = allowed
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if self.allowed and newurl.startswith("https://"):
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return None
+
+
+def download(url, limit, *, allow_redirect=False):
+    opener = build_opener(ProxyHandler({}), HTTPSRedirects(allow_redirect))
+    request = Request(url, headers={"User-Agent": "mist-ip-assess"})
+    with opener.open(request, timeout=15) as response:
+        data = response.read(limit + 1)
+        size = response.headers.get("Content-Length")
+        if len(data) > limit or (size is not None and int(size) != len(data)):
+            raise ValueError("ответ слишком большой или получен не полностью")
+        return data
+
+
+def detect_ipv4():
+    try:
+        ip = IPv4Address(download(IPV4_REFLECTOR, 64).decode("ascii").strip())
+        if ip.is_global and not ip.is_multicast:
+            return ip
+    except HTTPError as error:
+        raise ValueError(f"определение исходящего IPv4: HTTP {error.code}") from None
+    except (OSError, HTTPException, ValueError):
+        pass
+    raise ValueError("не удалось определить публичный исходящий IPv4 ноды")
+
+
+def kneta_log_observations(log, run_id, job_id):
+    for line in log.decode("utf-8").splitlines():
+        match = KNETA_EXIT.match(line)
+        if match:
+            observed_at, number, protocol, exit_ipv4 = match.groups()
+            if protocol in TUNNEL_PROTOCOLS:
+                yield kneta_observation(run_id, job_id, int(number), observed_at, protocol, exit_ipv4)
+
+
+def public_kneta():
+    try:
+        runs_url = f"{KNETA_API}/workflows/check-proxies.yml/runs?branch=main&status=success&per_page=1"
+        run = json.loads(download(runs_url, 1024 * 1024))["workflow_runs"][0]
+        if (run["path"], run["head_branch"], run["status"], run["conclusion"]) != (
+            ".github/workflows/check-proxies.yml", "main", "completed", "success"
+        ):
+            raise ValueError("ожидался успешный прогон Check proxies из main")
+        run_id = int(run["id"])
+        jobs = json.loads(download(f"{KNETA_API}/runs/{run_id}/jobs", 1024 * 1024))["jobs"]
+        [job] = [item for item in jobs if item["name"] == "check" and item["conclusion"] == "success"]
+        job_id = int(job["id"])
+        log = download(f"{KNETA_API}/jobs/{job_id}/logs", 8 * 1024 * 1024, allow_redirect=True)
+        rows = list(kneta_log_observations(log, run_id, job_id))
+    except HTTPError as error:
+        raise ValueError(f"журнал Kneta недоступен: HTTP {error.code}") from None
+    except (OSError, HTTPException, KeyError, IndexError, TypeError, ValueError):
+        raise ValueError("не удалось получить подтверждённые данные из журнала Kneta") from None
+    if not rows:
+        raise ValueError("в публичном журнале Kneta нет подтверждённых выходов IPv4")
+    coverage = {
+        "source": "Kneta", "run_id": run_id, "job_id": job_id,
+        "first_observed_at": iso(min(row.observed_at for row in rows)),
+        "last_observed_at": iso(max(row.observed_at for row in rows)),
+    }
+    return rows, coverage
 
 
 def read_json(path):
@@ -300,9 +383,16 @@ def print_human(result):
     print(f"Входных строк {result['input_rows']}. Строки после даты оценки {result['future_rows_skipped']}.")
 
 
+def print_auto_coverage(coverage):
+    print(f"\033[38;5;73mИсходящий IPv4 ноды · источник ipify\033[0m")
+    print(f"\033[1;33mKneta · прогон {coverage['run_id']} · "
+          f"{coverage['first_observed_at']} - {coverage['last_observed_at']}\033[0m")
+
+
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("ipv4", type=IPv4Address)
+    parser.add_argument("ipv4", type=IPv4Address, nargs="?")
+    parser.add_argument("--auto", action="store_true", help="определить IPv4 и загрузить свежий публичный журнал Kneta")
     parser.add_argument("--neighbors", type=IPv4Network)
     parser.add_argument("--kneta", type=Path, action="append", default=[])
     parser.add_argument("--snapshot", type=Path, action="append", default=[])
@@ -311,18 +401,42 @@ def run():
     parser.add_argument("--max-age-days", type=int, default=30)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    network = args.neighbors or IPv4Network(f"{args.ipv4}/24", strict=False)
-    if args.ipv4 not in network or args.max_age_days < 0:
-        parser.error("IP должен входить в диапазон, окно давности не может быть отрицательным")
+    if args.auto == (args.ipv4 is not None):
+        parser.error("укажите один IPv4 или --auto")
+    if args.auto and (args.neighbors or args.kneta or args.snapshot or args.v27 or args.as_of):
+        parser.error("--auto использует диапазон /24 и текущий журнал Kneta")
+    if args.max_age_days < 0:
+        parser.error("окно давности не может быть отрицательным")
     try:
-        data = (row for paths, reader in ((args.kneta, load_kneta), (args.snapshot, load_json))
-                for path in paths for row in reader(path))
-        result = assess(args.ipv4, network, data, args.as_of or Timestamp(datetime.now(timezone.utc)), args.max_age_days, args.v27)
+        if args.auto:
+            address = detect_ipv4()
+            data, coverage = public_kneta()
+        else:
+            address = args.ipv4
+            data = (row for paths, reader in ((args.kneta, load_kneta), (args.snapshot, load_json))
+                    for path in paths for row in reader(path))
+            coverage = None
+        network = args.neighbors or IPv4Network(f"{address}/24", strict=False)
+        if address not in network:
+            parser.error("IP должен входить в диапазон")
+        as_of = args.as_of or Timestamp(datetime.now(timezone.utc))
+        if coverage:
+            cutoff = as_of.before(args.max_age_days)
+            if not any(cutoff <= item.observed_at <= as_of for item in data):
+                last = coverage["last_observed_at"]
+                raise ValueError(f"нет свежих наблюдений Kneta в заданном окне, последняя запись {last}")
+        result = assess(address, network, data, as_of, args.max_age_days, args.v27)
     except (KeyError, TypeError, ValueError, OSError, OverflowError) as exc:
+        if args.auto:
+            parser.exit(2, f"\033[0;31mСТОП\033[0m: {exc}\n")
         parser.exit(2, f"Ошибка входных данных: {exc}\n")
+    if coverage:
+        result["coverage"] = coverage
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
+        if coverage:
+            print_auto_coverage(coverage)
         print_human(result)
 
 

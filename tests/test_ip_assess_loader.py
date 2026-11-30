@@ -1,12 +1,14 @@
 """Exercise one pinned download and the actual child interpreter without the network."""
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from hashlib import sha256
 from http.client import IncompleteRead
 import importlib.util
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
+import runpy
 import shlex
 import subprocess
 import sys
@@ -158,7 +160,7 @@ class IPLoaderTests(unittest.TestCase):
         with TemporaryDirectory(prefix="ip-doc-test-") as folder:
             snapshot = Path(folder) / "ip-snapshot.json"
             snapshot.write_text(sample, encoding="utf-8")
-            args = [str(snapshot) if x == snapshot.name else x for x in argv[4:]]
+            args = ["192.0.2.10", "--snapshot", str(snapshot), "--as-of", "2026-11-29T12:15:00+03:00"]
             with (patch("urllib.request.urlopen", return_value=Response(LOADER.read_bytes(), permanent)) as bootstrap,
                   patch("urllib.request.build_opener", return_value=Mock(open=self.open_fixture)),
                   patch("subprocess.run", side_effect=lambda call, check: self.capture_run(call)),
@@ -171,6 +173,109 @@ class IPLoaderTests(unittest.TestCase):
         self.assertEqual(len(self.children), 1)
         self.assertIn("наблюдался как VPN-выход", self.children[0][1].stdout)
         self.assertIn("VERIFIED", stderr.getvalue())
+
+    def test_documented_auto_button_uses_exact_args_without_input(self):
+        line, = (line for line in (DIAGNOSTICS / "ip-assess.md").read_text(encoding="utf-8").splitlines()
+                 if line.startswith("python3 -I -c"))
+        self.assertEqual(line.count("\\"), 1)
+        argv = shlex.split(line[:-2])
+        self.assertEqual(argv[4:], ["--auto"])
+        permanent = "https://raw.githubusercontent.com/InkoParadox/server-tools/refs/heads/main/diagnostics/ip-assess-loader.py"
+        kneta = "https://api.github.com/repos/koffecito/Kneta/actions"
+        stamp = datetime.now(timezone.utc).isoformat()
+        files = {
+            "https://api.ipify.org": b"8.8.8.8",
+            f"{kneta}/workflows/check-proxies.yml/runs?branch=main&status=success&per_page=1": json.dumps({
+                "workflow_runs": [{"path": ".github/workflows/check-proxies.yml", "head_branch": "main",
+                                   "status": "completed", "conclusion": "success", "id": 123}]
+            }).encode(),
+            f"{kneta}/runs/123/jobs": b'{"jobs":[{"name":"check","conclusion":"success","id":456}]}',
+            f"{kneta}/jobs/456/logs": (
+                f"{stamp} [xray 6] OK   (tcp ок) (429) vless://192.0.2.12:443 8.8.8.9 | US\n"
+                f"{stamp} [xray 7] OK   vless://8.8.8.10:443 2001:db8::1 | US\n"
+                f"{stamp} [xray 8] OK   vless://8.8.8.11:443 | ??\n"
+            ).encode(),
+        }
+        source_urls = []
+        stdout = StringIO()
+        stderr = StringIO()
+
+        def open_fixture(request, timeout):
+            url = request.full_url
+            if url in self.files:
+                return self.open_fixture(request, timeout)
+            self.assertEqual(timeout, 15)
+            source_urls.append(url)
+            return Response(files[url], url)
+
+        def run_verified(call, check):
+            self.assertEqual(call[:2], [sys.executable, "-I"])
+            self.assertEqual(call[3:], ["--auto"])
+            with patch.object(sys, "argv", call[2:]):
+                runpy.run_path(call[2], run_name="__main__")
+            return subprocess.CompletedProcess(call, 0)
+
+        with (patch("urllib.request.urlopen", return_value=Response(LOADER.read_bytes(), permanent)),
+              patch("urllib.request.build_opener", return_value=Mock(open=open_fixture)),
+              patch("subprocess.run", side_effect=run_verified),
+              patch.object(sys, "argv", ["-c", *argv[4:]]),
+              patch("builtins.input", side_effect=AssertionError("unexpected input prompt")),
+              redirect_stderr(stderr), redirect_stdout(stdout)):
+            with self.assertRaises(SystemExit) as finished:
+                exec(compile(argv[3], "<Xshell>", "exec"), {"__name__": "__main__"})
+
+        self.assertEqual(finished.exception.code, 0)
+        self.assertEqual(self.urls, list(self.files))
+        self.assertEqual(source_urls, list(files))
+        self.assertIn("8.8.8.8 · срез 8.8.8.0/24", stdout.getvalue())
+        self.assertIn("VPN-выходы у соседей · 1", stdout.getvalue())
+        self.assertIn("8.8.8.9", stdout.getvalue())
+        self.assertNotIn("8.8.8.10", stdout.getvalue())
+        self.assertIn("Kneta · прогон 123", stdout.getvalue())
+        self.assertIn("VERIFIED", stderr.getvalue())
+
+    def test_auto_unavailable_source_does_not_report_zero_matches(self):
+        script = DIAGNOSTICS / loader.SCRIPT
+        ipify = "https://api.ipify.org"
+        for failing_host in ("api.ipify.org", "api.github.com"):
+            with self.subTest(failing_host=failing_host):
+                stderr = StringIO()
+                stdout = StringIO()
+
+                def open_fixture(request, timeout):
+                    url = request.full_url
+                    if failing_host == "api.github.com" and url == ipify:
+                        return Response(b"8.8.8.8", url)
+                    raise HTTPError(url, 403, "unavailable", {}, None)
+
+                with (patch("urllib.request.build_opener", return_value=Mock(open=open_fixture)),
+                      patch.object(sys, "argv", [str(script), "--auto"]),
+                      redirect_stdout(stdout), redirect_stderr(stderr)):
+                    with self.assertRaises(SystemExit) as finished:
+                        runpy.run_path(str(script), run_name="__main__")
+                self.assertEqual(finished.exception.code, 2)
+                self.assertIn("СТОП", stderr.getvalue())
+                self.assertIn("HTTP 403", stderr.getvalue())
+                self.assertEqual(stdout.getvalue(), "")
+
+    def test_auto_stale_or_future_only_log_is_not_a_negative_match(self):
+        script = DIAGNOSTICS / loader.SCRIPT
+        run = runpy.run_path(str(script))["run"]
+        address = run.__globals__["IPv4Address"]("8.8.8.8")
+        for stamp in ("2000-01-01T00:00:00Z", "2099-01-01T00:00:00Z"):
+            with self.subTest(stamp=stamp):
+                observation = run.__globals__["kneta_observation"](123, 456, 1, stamp, "vless", "8.8.8.9")
+                fixture = {
+                    "detect_ipv4": lambda: address,
+                    "public_kneta": lambda: ([observation], {"last_observed_at": stamp}),
+                }
+                stderr = StringIO()
+                with (patch.dict(run.__globals__, fixture), patch.object(sys, "argv", [str(script), "--auto"]),
+                      redirect_stderr(stderr)):
+                    with self.assertRaises(SystemExit) as finished:
+                        run()
+                self.assertEqual(finished.exception.code, 2)
+                self.assertIn("нет свежих наблюдений Kneta", stderr.getvalue())
 
 
 if __name__ == "__main__":
