@@ -20,6 +20,8 @@ python3 -I -c 'import urllib.request as u;q=u.Request("https://raw.githubusercon
 
 The loader uses Python 3.8 or newer with trusted HTTPS certificates. The diagnostic uses Bash and `procps` tools (`vmstat`, `top`, `free`). Copy the `ДЛЯ ПОДДЕРЖКИ` section into a support ticket.
 
+**Live VPS check:** On 2026-12-18, the owner ran the published command in a VPS shell. The loader verified the script from commit `06f0245811a088efe5376b146b3d3a85cda08ed7`. All 30 two-second samples completed, CPU steal was 0% throughout, and the `top` snapshot matched the selected sample timestamp.
+
 All download errors, checksum mismatches and syntax failures stop before execution. Mutable benchmark endpoint changes fail closed and require a reviewed hash update. Each file is independent so it can be downloaded on its own. No Xshell export, private infrastructure configuration or credentials belong here.
 
 Focused local fixtures for the Xshell V1 bundle checked failure propagation, socket activation, IPv6 addresses and CPU no-data handling. They do not prove native Linux behavior, VPS connectivity or Xshell Send String. Publication in draft is preparation only; main requires the owner's separate approval.
